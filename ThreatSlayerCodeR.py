@@ -216,6 +216,7 @@ class SecurityMonitor:
             "• درع JS: طبقة تخفيف مساعدة بعد التحميل (Post-Load).",
             f"• وضع الخصوصية: {policy.privacy_mode}",
             f"• قاعدة Phishing.Database: {db_info['count']} نطاق | التحديث: {db_info['last_sync_str']}",
+            f"• قائمة الحظر المخصصة: {len(CUSTOM_BLOCKED_LINKS)} عنصر",
             f"• فحص Cloudflare 1.1.1.2: {'ON' if policy.cloudflare_dns_enabled else 'OFF'}",
             f"• الفحص المسبق الصارم: {'ON' if policy.pre_scan_enabled else 'OFF'}",
             f"• قفل النطاق: {lock_desc}",
@@ -230,7 +231,7 @@ class SecurityMonitor:
             f"• رفض بروتوكولات غير HTTPS: {s['http_scheme']}",
             f"• أخطاء شهادات TLS/SSL: {s['ssl']}",
             f"• حظر التحميلات: {s['downloads']}",
-            f"• صد تحويلات خارج القفل: {s['redirects']}",
+            f"• صد تحويلات / قائمة مخصصة: {s['redirects']}",
             f"• تنظيف DOM بعد التحميل: {s['ads_traps']}",
             f"• استشارات البوت: {s['bot_blocks']}",
             f"• عمليات مسح التخزين: {s['storage']}",
@@ -263,9 +264,23 @@ def build_ssl_context():
 
 
 class PhishingDatabase:
-    FEED_URL = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt"
+    # (الاسم، الرابط) - لإضافة قائمة جديدة أضف سطراً هنا
+    FEEDS = (
+        ("destroylist", "https://raw.githubusercontent.com/phishdestroy/destroylist/main/list.txt"),
+        ("phishunt", "https://phishunt.io/blocklist/domains.txt"),
+        ("blp-phishing", "https://blocklistproject.github.io/Lists/alt-version/phishing-nl.txt"),
+        ("blp-malware", "https://blocklistproject.github.io/Lists/alt-version/malware-nl.txt"),
+        ("blp-scam", "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt"),
+        ("blp-ransomware", "https://blocklistproject.github.io/Lists/alt-version/ransomware-nl.txt"),
+        ("blp-redirect", "https://blocklistproject.github.io/Lists/alt-version/redirect-nl.txt"),
+        ("hagezi-tif", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt"),
+        ("phishing-database", "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt"),
+        # ("malicious-links", "ضع هنا رابط القائمة الخام"),
+    )
+    # مضيفات لا تحظر أبداً حتى لو ظهرت بالخطأ في قائمة
+    NEVER_BLOCK = {"google.com", "www.google.com", "github.com", "raw.githubusercontent.com"}
     SYNC_INTERVAL_SEC = 86400
-    _DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]$")
+    _DOMAIN_RE = re.compile(r"^[a-z0-9_][a-z0-9_.-]{1,251}[a-z0-9]$")
 
     def __init__(self, db_path, monitor):
         self.db_path = db_path
@@ -281,7 +296,11 @@ class PhishingDatabase:
             self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
-            self._conn.execute("CREATE TABLE IF NOT EXISTS phishing_domains (domain TEXT PRIMARY KEY)")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS threat_domains "
+                "(domain TEXT, source TEXT, PRIMARY KEY (domain, source))"
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_source ON threat_domains(source)")
             self._conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             self._conn.commit()
         except Exception as e:
@@ -293,8 +312,8 @@ class PhishingDatabase:
         with self._read_lock:
             if self._conn:
                 try:
-                    row_c = self._conn.execute("SELECT value FROM meta WHERE key='count'").fetchone()
-                    row_t = self._conn.execute("SELECT value FROM meta WHERE key='last_sync'").fetchone()
+                    row_c = self._conn.execute("SELECT value FROM meta WHERE key='multi_count'").fetchone()
+                    row_t = self._conn.execute("SELECT value FROM meta WHERE key='multi_sync'").fetchone()
                     if row_c:
                         count = int(row_c[0])
                     if row_t:
@@ -336,70 +355,89 @@ class PhishingDatabase:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @classmethod
+    def parse_line(cls, line):
+        line = line.strip().lower()
+        if not line or line.startswith(("#", "!", "[")):
+            return ""
+        parts = line.split()
+        item = parts[0]
+        if item in ("0.0.0.0", "127.0.0.1") and len(parts) > 1:
+            item = parts[1]
+        if "://" in item:
+            item = urlparse(item).hostname or ""
+        if item.startswith("*."):
+            item = item[2:]
+        item = item.strip(".")
+        if "." not in item or not cls._DOMAIN_RE.match(item):
+            return ""
+        return item
+
+    def _import_feed(self, conn, name, url, ctx):
+        req = urllib.request.Request(url, headers={"User-Agent": "codeR-Fortress/3.0"})
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS staging (domain TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM staging")
+        batch = []
+        insert = "INSERT OR IGNORE INTO staging(domain) VALUES (?)"
+        with urllib.request.urlopen(req, context=ctx, timeout=30.0) as resp:
+            for raw_line in resp:
+                domain = self.parse_line(raw_line.decode("utf-8", errors="ignore"))
+                if domain:
+                    batch.append((domain,))
+                if len(batch) >= 5000:
+                    conn.executemany(insert, batch)
+                    batch.clear()
+        if batch:
+            conn.executemany(insert, batch)
+        total = conn.execute("SELECT COUNT(*) FROM staging").fetchone()[0]
+        conn.commit()
+        if total < 20:
+            raise ValueError(f"feed too small ({total})")
+        with conn:
+            conn.execute("DELETE FROM threat_domains WHERE source=?", (name,))
+            conn.execute("INSERT INTO threat_domains SELECT domain, ? FROM staging", (name,))
+        return total
+
     def _download_and_import(self):
         ctx = build_ssl_context()
-        req = urllib.request.Request(
-            self.FEED_URL,
-            headers={"User-Agent": "codeR-Fortress/3.0"},
-        )
         wconn = None
+        ok_feeds, failed = 0, []
         try:
-            resp = urllib.request.urlopen(req, context=ctx, timeout=20.0)
-            wconn = sqlite3.connect(self.db_path, timeout=20.0)
+            wconn = sqlite3.connect(self.db_path, timeout=30.0)
             wconn.execute("PRAGMA journal_mode=WAL")
             wconn.execute("PRAGMA synchronous=NORMAL")
-            wconn.execute("DROP TABLE IF EXISTS phishing_staging")
-            wconn.execute("CREATE TABLE phishing_staging (domain TEXT PRIMARY KEY)")
-
-            batch = []
-            for raw_line in resp:
-                line = raw_line.decode("ascii", errors="ignore").strip().lower()
-                if not line or line.startswith("#"):
-                    continue
-                if self._DOMAIN_RE.match(line):
-                    batch.append((line,))
-                if len(batch) >= 5000:
-                    wconn.executemany("INSERT OR IGNORE INTO phishing_staging(domain) VALUES (?)", batch)
-                    wconn.commit()
-                    batch.clear()
-
-            if batch:
-                wconn.executemany("INSERT OR IGNORE INTO phishing_staging(domain) VALUES (?)", batch)
-                wconn.commit()
-            resp.close()
-
-            total_row = wconn.execute("SELECT COUNT(*) FROM phishing_staging").fetchone()
-            total = int(total_row[0]) if total_row else 0
-            if total < 1000:
-                wconn.execute("DROP TABLE IF EXISTS phishing_staging")
-                wconn.commit()
-                self.monitor.log("errors", f"Phishing feed too small ({total}), kept old DB")
-                return False, f"ملف القائمة غير مكتمل ({total})"
-
-            now_str = str(time.time())
+            for name, url in self.FEEDS:
+                try:
+                    total = self._import_feed(wconn, name, url, ctx)
+                    ok_feeds += 1
+                    self.monitor.log("storage", f"Feed {name}: {total}", increment=0)
+                except Exception as e:
+                    wconn.rollback()
+                    failed.append(name)
+                    self.monitor.log("errors", f"Feed {name} failed: {e}")
+            if not ok_feeds:
+                return False, "فشل تحديث كل القوائم"
+            count = wconn.execute("SELECT COUNT(DISTINCT domain) FROM threat_domains").fetchone()[0]
             with wconn:
-                wconn.execute("DELETE FROM phishing_domains")
-                wconn.execute("INSERT INTO phishing_domains SELECT domain FROM phishing_staging")
-                wconn.execute("DROP TABLE IF EXISTS phishing_staging")
-                wconn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('count', ?)", (str(total),))
-                wconn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_sync', ?)", (now_str,))
-
-            self.monitor.log("storage", f"Phishing.Database synced: {total} active domains", increment=0)
-            return True, f"تم تحديث قاعدة التصيّد: {total} نطاق نشط"
-
+                wconn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('multi_count', ?)", (str(count),))
+                wconn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('multi_sync', ?)", (str(time.time()),))
+            msg = f"تم تحديث {ok_feeds} قوائم: {count} نطاق"
+            if failed:
+                msg += f" | فشل: {', '.join(failed)}"
+            return True, msg
         except Exception as e:
-            self.monitor.log("errors", f"Phishing DB sync failed: {e}")
-            return False, f"فشل تحديث Phishing.Database: {e}"
+            self.monitor.log("errors", f"Feeds sync failed: {e}")
+            return False, f"فشل تحديث القوائم: {e}"
         finally:
             if wconn:
-                try:
-                    wconn.close()
-                except Exception:
-                    pass
+                wconn.close()
 
     def is_phishing(self, host):
         h = NavigationGuard.normalize_host(host)
         if not h or NavigationGuard.parse_ip(h) is not None:
+            return False, ""
+
+        if h in self.NEVER_BLOCK:
             return False, ""
 
         parts = [p for p in h.split(".") if p]
@@ -417,10 +455,10 @@ class PhishingDatabase:
                 return False, ""
             try:
                 placeholders = ",".join("?" for _ in candidates)
-                sql = f"SELECT domain FROM phishing_domains WHERE domain IN ({placeholders}) LIMIT 1"
+                sql = f"SELECT domain, source FROM threat_domains WHERE domain IN ({placeholders}) LIMIT 1"
                 row = self._conn.execute(sql, candidates).fetchone()
                 if row:
-                    return True, row[0]
+                    return True, f"{row[0]} @ {row[1]}"
             except Exception as e:
                 self.monitor.log("errors", f"SQLite query error: {e}")
         return False, ""
@@ -596,7 +634,7 @@ class CloudflareSecurityGuard:
 
 
 # =========================================================
-# 4. NAVIGATION GUARD, ANTI-SSRF & LINK INSPECTOR
+# 4. NAVIGATION GUARD, ANTI-SSRF, CUSTOM BLOCKLIST & LINK INSPECTOR
 # =========================================================
 
 AD_AND_TRACKER_HOSTS = (
@@ -610,6 +648,51 @@ AD_AND_TRACKER_HOSTS = (
     "openx.net", "scorecardresearch.com", "quantserve.com",
     "hotjar.com", "mc.yandex.ru",
 )
+
+# ---------------------------------------------------------
+# قائمة الحظر الخاصة بك: أضف هنا كل ما تريد.
+#  - "example.com"            يحظر النطاق وكل نطاقاته الفرعية
+#  - "example.com/ads"        يحظر هذا المسار فقط على ذلك النطاق
+#  - اكتبها بحروف صغيرة، مع أو بدون https://
+#  - كل عنصر بين علامتي اقتباس وبعده فاصلة
+# ---------------------------------------------------------
+CUSTOM_BLOCKED_LINKS = (
+    "example-bad.com",
+    "tracker.site.net",
+    "somesite.com/ads",
+    "wuytg.com",
+    "comvid.website",
+    # أضف المزيد هنا ...
+)
+
+
+class CustomBlocklist:
+    @staticmethod
+    def clean(raw):
+        e = (raw or "").strip().lower()
+        for p in ("https://", "http://"):
+            if e.startswith(p):
+                e = e[len(p):]
+        return e.strip("/")
+
+    @classmethod
+    def match(cls, url):
+        try:
+            p = urlparse(url if "://" in url else "https://" + url)
+        except Exception:
+            return ""
+        host = (p.hostname or "").lower().strip(".")
+        host_path = host + (p.path or "").lower()
+        for raw in CUSTOM_BLOCKED_LINKS:
+            e = cls.clean(raw)
+            if not e:
+                continue
+            if "/" in e:
+                if e in host_path:
+                    return e
+            elif host == e or host.endswith("." + e):
+                return e
+        return ""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -738,6 +821,10 @@ class NavigationGuard:
         if cls.host_matches_ad(host):
             return False, f"Blocked ad/tracker host: {host}"
 
+        hit = CustomBlocklist.match(url)
+        if hit:
+            return False, f"Blocked custom list: {hit}"
+
         if locked_target:
             target = cls.normalize_host(locked_target)
             target_ip = cls.parse_ip(target)
@@ -777,7 +864,12 @@ class LinkInspector:
     def static_audit(cls, url, phishing_db=None, use_phishing_db=True):
         ok, info = NavigationGuard.validate_url(url, https_only=True)
         if not ok:
-            cat = "ssrf_lan" if "private/local IP" in info else "pre_scan"
+            if "private/local IP" in info:
+                cat = "ssrf_lan"
+            elif "custom list" in info:
+                cat = "redirects"
+            else:
+                cat = "pre_scan"
             return {"safe": False, "category": cat, "reason": info, "warnings": [], "host": ""}
 
         host = info
@@ -1330,7 +1422,7 @@ p{color:#e0e0e0;line-height:1.7;font-size:14px;}
 <body>
 <div class="box">
   <h2>🛡️ تم حظر موقع خطر أو غير آمن</h2>
-  <p>تم رفض هذا الرابط بواسطة طبقات الحماية (Phishing.Database / Cloudflare 1.1.1.2 / TLS / SSRF).</p>
+  <p>تم رفض هذا الرابط بواسطة طبقات الحماية (قائمة الحظر / Phishing.Database / Cloudflare 1.1.1.2 / TLS / SSRF).</p>
   <p><b>اضغط BACK بالأعلى للعودة إلى آخر صفحة آمنة.</b></p>
 </div>
 </body></html>"""
@@ -1372,12 +1464,14 @@ JS_RUNTIME_WIPE = r"""
 """
 
 
-def build_js_postload_mitigation(strict_sw):
+def build_js_postload_mitigation(strict_sw, custom_blocks=None):
     strict_flag = "true" if strict_sw else "false"
     ad_json = json.dumps(list(AD_AND_TRACKER_HOSTS))
+    custom_json = json.dumps([CustomBlocklist.clean(x) for x in (custom_blocks or []) if x])
     return (
         f"window.__fortressStrictSW = {strict_flag};\n"
         f"window.__adHosts = {ad_json};\n"
+        f"window.__customBlocked = {custom_json};\n"
         + r"""
 (function() {
     if (window.__fortressV3Installed) return 0;
@@ -1474,13 +1568,58 @@ def build_js_postload_mitigation(strict_sw):
         }
         return false;
     }
+
+    var __bl = window.__customBlocked || [];
+    function isCustomBlocked(u) {
+        if (!u) return false;
+        var h = '', hp = '';
+        try {
+            var x = new URL(u.toString(), location.href);
+            h = x.hostname.toLowerCase();
+            hp = h + x.pathname.toLowerCase();
+        } catch(e) { return false; }
+        for (var i = 0; i < __bl.length; i++) {
+            var e = __bl[i];
+            if (!e) continue;
+            if (e.indexOf('/') !== -1) {
+                if (hp.indexOf(e) !== -1) return true;
+            } else if (h === e || (h.length > e.length && h.slice(-(e.length + 1)) === '.' + e)) {
+                return true;
+            }
+        }
+        return false;
+    }
     function isAdUrl(u) {
         var low = (u || '').toString().toLowerCase();
         for (var x = 0; x < window.__adHosts.length; x++) {
             if (low.indexOf(window.__adHosts[x]) !== -1) return true;
         }
-        return false;
+        return isCustomBlocked(u);
     }
+
+    function purgeCustom() {
+        var n = 0;
+        try {
+            document.querySelectorAll('a[href],area[href],iframe[src],frame[src],script[src],img[src],embed[src],video[src],source[src],link[href],form[action]').forEach(function(el) {
+                var v = el.getAttribute('href') || el.getAttribute('src') || el.getAttribute('action');
+                if (isCustomBlocked(v)) { el.remove(); n++; }
+            });
+            document.querySelectorAll('meta[http-equiv="refresh"]').forEach(function(m) {
+                var c = (m.getAttribute('content') || '').split(/url=/i)[1];
+                if (c && isCustomBlocked(c.replace(/['"]/g, ''))) { m.remove(); n++; }
+            });
+        } catch(e) {}
+        return n;
+    }
+    window.__purgeCustom = purgeCustom;
+    purgeCustom();
+    try {
+        var __t = null;
+        new MutationObserver(function() {
+            if (__t) return;
+            __t = setTimeout(function() { __t = null; purgeCustom(); }, 150);
+        }).observe(document.documentElement, {childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'src', 'action']});
+    } catch(e) {}
 
     document.addEventListener('click', function(e) {
         var el = e.target && e.target.closest ? e.target.closest('a') : null;
@@ -1489,6 +1628,7 @@ def build_js_postload_mitigation(strict_sw):
             if (isBadUrl(href) || isAdUrl(href)) {
                 e.preventDefault();
                 e.stopPropagation();
+                e.stopImmediatePropagation();
             }
         }
     }, true);
@@ -1594,6 +1734,7 @@ def build_js_postload_mitigation(strict_sw):
 JS_DOM_SWEEP = r"""
 (function() {
     var c = 0;
+    if (window.__purgeCustom) c += window.__purgeCustom();
     var bad = document.querySelectorAll(
         'a[href^="http://"], a[href^="intent://"], a[href^="market://"], a[href^="javascript:"], a[href^="file://"], a[href^="content://"], ' +
         'iframe[src^="http://"], script[src^="http://"], img[src^="http://"], link[href^="http://"], ' +
@@ -2071,6 +2212,7 @@ class CodeRFortressV3App(App):
             f"• Cloudflare Security (1.1.1.2): {'ON' if self.policy.cloudflare_dns_enabled else 'OFF'}\n"
             f"• الفحص المسبق الصارم (Pre-Scan): {'ON' if self.policy.pre_scan_enabled else 'OFF'}\n"
             f"• المسح التلقائي عند الإغلاق (Auto-Wipe): {'ON' if self.policy.auto_wipe_on_exit else 'OFF'}\n"
+            f"• قائمة الحظر المخصصة: {len(CUSTOM_BLOCKED_LINKS)} عنصر\n"
             f"• قاعدة Phishing.Database: {db_info['count']} نطاق (آخر تحديث: {db_info['last_sync_str']})"
         )
         self.show_dialog(
@@ -2109,7 +2251,7 @@ class CodeRFortressV3App(App):
 
     def _force_sync_phish_db(self):
         if self.phishing_db:
-            self.toast("جاري تحميل قائمة Phishing.Database من GitHub...")
+            self.toast("جاري تحميل قوائم الحظر...")
             self.phishing_db.sync_async(force=True, on_complete=self._on_phish_sync_done)
 
     def _manual_wipe(self):
@@ -2132,7 +2274,7 @@ class CodeRFortressV3App(App):
         warns = "\n".join(f"⚠ {w}" for w in audit["warnings"]) if audit["warnings"] else "لا توجد مؤشرات اشتباه بنيوية."
         msg = (
             f"الرابط المستهدف:\n{target}\n\n"
-            f"• الفحص المحلي (الهيكلي + Phishing.Database): {'سليم' if audit['safe'] else 'مرفوض (' + audit['reason'] + ')'}\n"
+            f"• الفحص المحلي (الهيكلي + قائمتك + Phishing.Database): {'سليم' if audit['safe'] else 'مرفوض (' + audit['reason'] + ')'}\n"
             f"• ملاحظات البنية:\n{warns}\n\n"
             "• الفحص الحي: يفحص Cloudflare 1.1.1.2 + DNS/SSRF + TLS + التحويلات + ipinfo.io.\n"
             "• Safe View: يعرض النص النظيف عبر Python بدون JS أو صور."
@@ -2540,7 +2682,12 @@ class CodeRFortressV3App(App):
                         self.set_status(f"Blocked redirect ({reason})", alert=True)
                         self.toast("تم صد تحويل خارج النطاق المقفل!")
                         return
-                    cat = "ssrf_lan" if "private/local IP" in reason else "http_scheme"
+                    if "private/local IP" in reason:
+                        cat = "ssrf_lan"
+                    elif "custom list" in reason:
+                        cat = "redirects"
+                    else:
+                        cat = "http_scheme"
                     self.trigger_block_screen(cur_url, cat, reason)
                     return
 
@@ -2578,7 +2725,10 @@ class CodeRFortressV3App(App):
             if not self.on_block_page and self.policy.js_enabled:
                 if page_changed:
                     strict_sw = self.policy.privacy_mode in ("STRICT", "PARANOID")
-                    self.webview.evaluateJavascript(build_js_postload_mitigation(strict_sw), self._install_cb)
+                    self.webview.evaluateJavascript(
+                        build_js_postload_mitigation(strict_sw, CUSTOM_BLOCKED_LINKS),
+                        self._install_cb,
+                    )
                     self.webview.evaluateJavascript(JS_DOM_SWEEP, self._sweep_cb)
                 elif self.tick_counter % 10 == 0:
                     self.webview.evaluateJavascript(JS_DOM_SWEEP, self._sweep_cb)
